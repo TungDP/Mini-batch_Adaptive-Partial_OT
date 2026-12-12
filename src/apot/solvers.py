@@ -37,13 +37,19 @@ def plan_uot(C, eps, tau):
     return ot.unbalanced.sinkhorn_knopp_unbalanced(a, b, C, eps, tau)
 
 
-def plan_pot(C, s, eps=0.0):
-    """Partial OT moving total mass s in (0, 1] (m-POT)."""
-    C, a, b = _prep(C)
+def plan_pot(C, s, eps=0.0, a=None):
+    """Partial OT moving total mass s in (0, 1] (m-POT).
+    a: source weights (default uniform, summing to 1).  A source pool passes weights that sum to
+    more than 1; the source side then stays partial even when the whole target mass moves (s = 1)."""
+    C, a_uniform, b = _prep(C)
     if s <= 0:
         return np.zeros_like(C)
-    if s >= 1.0 - 1e-9:
-        return plan_ot(C, eps)
+    if a is None:
+        a = a_uniform
+        if s >= 1.0 - 1e-9:
+            return plan_ot(C, eps)
+    else:
+        s = min(s, float(a.sum()), float(b.sum()))
     if eps == 0:
         return ot.partial.partial_wasserstein(a, b, C, m=s, numItermax=NUM_ITER_MAX)
     P = ot.partial.entropic_partial_wasserstein(a, b, C, m=s, reg=eps)

@@ -24,7 +24,8 @@ from dataclasses import dataclass
 import numpy as np
 
 from . import solvers
-from .overlap import batch_overlap, expected_overlap, soft_overlap
+from .overlap import (batch_overlap, expected_overlap, expected_overlap_capacity, expected_overlap_counts,
+                      soft_overlap)
 
 WARM_S0 = 0.01  # start of the m-POT partial-DA ramp
 
@@ -38,6 +39,9 @@ class Batch:
     fs: np.ndarray = None        # source features (cluster rule)
     ft: np.ndarray = None        # target features
     C_signed: np.ndarray = None  # mixed-sign cost (aot rule)
+    a: np.ndarray = None         # source weights for the mass rules (None = uniform); set for a source pool
+    mass_cap: float = None       # upper limit on the mass of this batch (agreement gate); None = no limit
+    mass_req: float = None       # mass asked for this batch, already warmed (vote marginal); None = the rule's own mass
     step: int = 0
     total_steps: int = 1
 
@@ -64,8 +68,11 @@ class Rule:
         raise NotImplementedError
 
     def plan(self, b):
-        s = float(np.clip(self._warmed(self.mass(b), b), 0.0, 1.0))
-        return solvers.plan_pot(b.C, s, self.eps), {"s_req": s}
+        s = self._warmed(self.mass(b), b) if b.mass_req is None else b.mass_req
+        s = float(np.clip(s, 0.0, 1.0))
+        if b.mass_cap is not None:
+            s = min(s, float(b.mass_cap))
+        return solvers.plan_pot(b.C, s, self.eps, b.a), {"s_req": s}
 
 
 class OTRule(Rule):
@@ -244,14 +251,18 @@ class ExpectedRule(Rule):
     """Tuning-free level: s = E[class overlap] for this batch size.
     prior='uniform': balanced target classes; 'ema': running mean of the predicted target
     class probabilities (estimates label shift / partial targets); 'given': a fixed vector
-    (e.g. the true target prior, diagnostic only)."""
+    (e.g. the true target prior, diagnostic only).
+    src='stratified': the m-POT source sampler (same count for every class); 'batch': the class
+    counts of the source batch at hand, for a source sampler that is not uniform over classes;
+    'capacity': the class capacities of the batch at hand (source weights Batch.a), for a source
+    marginal that is reweighted by class while the sampler stays uniform."""
 
     name = "expected"
     needs = ("ys",)
 
-    def __init__(self, n_classes, eps=0.0, prior="uniform", prior_vec=None, ema=0.99, s_min=0.0):
+    def __init__(self, n_classes, eps=0.0, prior="uniform", prior_vec=None, ema=0.99, s_min=0.0, src="stratified"):
         super().__init__(eps)
-        self.n_classes, self.prior, self.ema, self.s_min = n_classes, prior, ema, s_min
+        self.n_classes, self.prior, self.ema, self.s_min, self.src = n_classes, prior, ema, s_min, src
         self.p = None if prior_vec is None else np.asarray(prior_vec, dtype=np.float64)
         self._cache = {}
         if prior == "ema":
@@ -262,6 +273,17 @@ class ExpectedRule(Rule):
         if self.prior == "ema":
             p_batch = b.pt[:, : self.n_classes].mean(0)
             self.p = p_batch if self.p is None else self.ema * self.p + (1 - self.ema) * p_batch
+        if self.src == "capacity":
+            if b.a is None:
+                raise ValueError("--expected_src capacity needs source weights (--src_capacity)")
+            p = np.ones(self.n_classes) if self.prior == "uniform" else self.p
+            cap = np.bincount(b.ys, weights=b.a, minlength=self.n_classes)
+            return max(self.s_min, expected_overlap_capacity(cap, p, b.C.shape[1]))
+        if self.src == "batch":
+            p = np.ones(self.n_classes) if self.prior == "uniform" else self.p
+            return max(self.s_min, expected_overlap_counts(np.bincount(b.ys, minlength=self.n_classes), p,
+                                                           b.C.shape[1]))
+        if self.prior == "ema":
             return max(self.s_min, expected_overlap(m, self.p, self.n_classes))
         if m not in self._cache:
             p = np.ones(self.n_classes) if self.prior == "uniform" else self.p
@@ -273,14 +295,25 @@ class PriceRule(Rule):
     """Fix a price lam per unit of moved mass instead of the mass itself.
     lam = kappa * scale, scale = EMA of the batch's median cost, so kappa is scale-free.
     With target_mass set, log(lam / scale) is adapted by dual ascent so that the running
-    average mass approaches target_mass while each batch still gets its own amount."""
+    average mass approaches target_mass while each batch still gets its own amount.
+
+    mode='plan' (default) trains on the price plan itself; the warm-up only lowers the controller's
+    target, so the moved mass lags the ramp at the start.  mode='mass' (needs target_mass) lets the
+    price pick only the mass: the exact price plan gives s_price, and the training plan is partial OT
+    at that mass with the rule's solver (eps), as in m-POT.  During the warm-up the mass is the m-POT
+    ramp WARM_S0 -> target_mass exactly, while the controller tunes the price in the background."""
 
     name = "price"
 
-    def __init__(self, kappa, eps=0.0, scale_ema=0.9, target_mass=None, dual_lr=0.05):
+    def __init__(self, kappa, eps=0.0, scale_ema=0.9, target_mass=None, dual_lr=0.05, mode="plan"):
         super().__init__(eps)
+        if mode not in ("plan", "mass"):
+            raise ValueError(mode)
+        if mode == "mass" and target_mass is None:
+            raise ValueError("price mode 'mass' needs a target mass")
         self.kappa, self.scale_ema = kappa, scale_ema
         self.target_mass, self.dual_lr = target_mass, dual_lr
+        self.mode = mode
         self.scale = None
         self.log_ratio = float(np.log(kappa))
 
@@ -292,6 +325,17 @@ class PriceRule(Rule):
             lam = float(np.exp(self.log_ratio)) * self.scale * w
             return solvers.plan_price(b.C, lam, self.eps), {"lam": lam}
         lam = float(np.exp(self.log_ratio)) * self.scale
+        if self.mode == "mass":
+            s_price = float(solvers.plan_price(b.C, lam, 0.0).sum())  # exact: a POT plan at its own mass
+            if w < 1.0:
+                target = WARM_S0 + (self.target_mass - WARM_S0) * w  # the m-POT ramp (RampRule)
+                s = target
+            else:
+                target = self.target_mass
+                s = s_price
+            self.log_ratio += self.dual_lr * (target - s_price)
+            s = float(np.clip(s, 0.0, 1.0))
+            return solvers.plan_pot(b.C, s, self.eps, b.a), {"lam": lam, "s_req": target, "sh_price": s_price}
         P = solvers.plan_price(b.C, lam, self.eps)
         target = self.target_mass if w >= 1.0 else max(WARM_S0, self.target_mass * w)
         self.log_ratio += self.dual_lr * (target - float(P.sum()))
@@ -329,6 +373,83 @@ class PPOTRule(Rule):
         return max(self.s_min, self.s)
 
 
+class FillRule(Rule):
+    """Fill-rate sampler on top of an m-POT rule (fixed or ramp).
+
+    fill rate of a source class = mass it sent / mass it offered (running means over about
+    `window` steps); it needs no target label.  Before `start` (a fraction of training) the
+    plan is exactly the base rule's.  From `start` on, the trainer draws the source batch with
+    class shares proportional to the fill rate (`sampler_probs`), the mass moves over `ramp`
+    of training from the base mass to the mass chosen by `mass_from`, and `loss_scale` keeps the
+    weight of the transport loss at that of the base mass.
+
+    mass_from: 'formula' = expected class overlap between the batch at hand and the fill estimate
+    of the target class shares (overshoots: the same estimate sits on both sides); 'pseudo' =
+    class overlap between the source batch and the target batch's predicted labels; 'oracle' =
+    the same with the true target labels (diagnostic only).  Every step also reports what the
+    label-free choices would have been (`sh_*`, logged, not used)."""
+
+    name = "fill"
+
+    def __init__(self, base, n_classes, start=0.4, ramp=0.2, window=500, floor=0.05, mass_from="formula"):
+        if not isinstance(base, (FixedRule, RampRule)):
+            raise ValueError("the fill-rate sampler needs --rule fixed or --rule ramp as its base")
+        if mass_from not in ("formula", "pseudo", "oracle"):
+            raise ValueError(mass_from)
+        super().__init__(base.eps)
+        self.base, self.n_classes, self.mass_from = base, n_classes, mass_from
+        self.start, self.ramp, self.keep, self.floor = start, ramp, 1.0 - 1.0 / window, floor
+        self.needs = tuple(set(base.needs) | {"ys", "pt"} | ({"yt"} if mass_from == "oracle" else set()))
+        self.sent, self.offered = np.zeros(n_classes), np.zeros(n_classes)
+
+    def active(self, step, total_steps):
+        return step >= self.start * total_steps
+
+    def fill(self):
+        return self.sent / np.maximum(self.offered, 1e-12)
+
+    def class_shares(self):
+        """Estimated target class shares: the fill rates, normalised."""
+        f = self.fill()
+        return f / f.sum() if f.sum() > 0 else np.full(self.n_classes, 1.0 / self.n_classes)
+
+    def sampler_probs(self):
+        return (1.0 - self.floor) * self.class_shares() + self.floor / self.n_classes
+
+    def base_mass(self, b):
+        return float(np.clip(self.base.mass(b), 0.0, 1.0))
+
+    def candidates(self, b):
+        """What each choice of mass would be for this batch pair."""
+        c = {"formula": expected_overlap_counts(np.bincount(b.ys, minlength=self.n_classes), self.class_shares(),
+                                                b.C.shape[1]),
+             "pseudo": batch_overlap(b.ys, b.pt[:, : self.n_classes].argmax(1), self.n_classes),
+             "soft": soft_overlap(b.ys, b.pt, self.n_classes)}
+        if self.mass_from == "oracle":
+            c["oracle"] = batch_overlap(b.ys, b.yt, self.n_classes)
+        return c
+
+    def mass(self, b, cand=None):
+        s0 = self.base_mass(b)
+        if not self.active(b.step, b.total_steps):
+            return s0
+        lam = min(1.0, (b.step - self.start * b.total_steps) / max(1.0, self.ramp * b.total_steps))
+        s1 = (cand or self.candidates(b))[self.mass_from]
+        return (1.0 - lam) * s0 + lam * s1
+
+    def plan(self, b):
+        cand = self.candidates(b)
+        s = float(np.clip(self.mass(b, cand), 0.0, 1.0))
+        P = solvers.plan_pot(b.C, s, self.eps, b.a)
+        info = {"s_req": s, "sh_formula": cand["formula"], "sh_pseudo": cand["pseudo"], "sh_soft": cand["soft"]}
+        if self.active(b.step, b.total_steps):
+            info["loss_scale"] = self.base_mass(b) / max(float(P.sum()), 1e-12)
+        w = 1.0 / b.C.shape[1]  # a source sample offers as much as a target sample holds
+        self.sent = self.keep * self.sent + (1 - self.keep) * np.bincount(b.ys, weights=P.sum(1), minlength=self.n_classes)
+        self.offered = self.keep * self.offered + (1 - self.keep) * w * np.bincount(b.ys, minlength=self.n_classes)
+        return P, info
+
+
 RULES = ["ot", "uot", "fixed", "ramp", "elbow", "curv", "cluster", "oracle", "pseudo",
          "expected", "price", "aot", "ppot"]
 LABEL_FREE = ["ot", "uot", "fixed", "ramp", "elbow", "curv", "cluster", "price"]
@@ -352,11 +473,19 @@ def add_rule_args(parser, default_eps=0.0):
                    help="mass warm-up: s x min(1, t/(warm_frac T)), floor 0.01 (0 = off; m-POT PDA ramp = 0.5)")
     g.add_argument("--pseudo_counts", type=str, default="hard", choices=["hard", "soft"])
     g.add_argument("--warmup", type=int, default=0, help="pseudo: steps blending in the prior")
-    g.add_argument("--prior", type=str, default="uniform", choices=["uniform", "ema", "true"])
+    g.add_argument("--prior", type=str, default="uniform", choices=["uniform", "ema", "true", "sampler", "probe"],
+                   help="expected: target class prior (sampler = the prior the source sampler uses; probe = mean "
+                        "class probability predicted once by a fixed model, needs --src_prior probe)")
+    g.add_argument("--expected_src", type=str, default="stratified", choices=["stratified", "batch", "capacity"],
+                   help="expected: source class counts assumed by the formula (batch = those of the batch at hand; "
+                        "capacity = the class capacities set by --src_capacity)")
     g.add_argument("--prior_ema", type=float, default=0.99)
     g.add_argument("--kappa", type=float, default=0.5, help="price: lam = kappa * EMA median cost")
     g.add_argument("--target_mass", type=float, default=-1.0, help="price: dual ascent (<0 = off)")
     g.add_argument("--dual_lr", type=float, default=0.05)
+    g.add_argument("--price_mode", type=str, default="plan", choices=["plan", "mass"],
+                   help="price: 'plan' trains on the price plan; 'mass' uses the price only to pick the mass "
+                        "(m-POT ramp during the warm-up, then partial OT at the price's mass)")
     g.add_argument("--aot_alpha", type=float, default=0.01)
     g.add_argument("--aot_beta", type=float, default=5.0)
     g.add_argument("--ppot_tau", type=float, default=0.9)
@@ -393,13 +522,15 @@ def _build_rule(args, n_classes=None, prior_vec=None, seed=0):
     if r == "pseudo":
         return PseudoRule(n_classes, eps, args.pseudo_counts, args.warmup, args.s_min)
     if r == "expected":
-        prior = "given" if args.prior == "true" else args.prior
+        prior = "given" if args.prior in ("true", "sampler", "probe") else args.prior
         if prior == "given" and prior_vec is None:
-            raise ValueError("--prior true needs the target class prior")
-        return ExpectedRule(n_classes, eps, prior, prior_vec, args.prior_ema, args.s_min)
+            raise ValueError(f"--prior {args.prior} needs a class prior")
+        return ExpectedRule(n_classes, eps, prior, prior_vec, args.prior_ema, args.s_min,
+                            getattr(args, "expected_src", "stratified"))
     if r == "price":
         tm = args.target_mass if args.target_mass >= 0 else None
-        return PriceRule(args.kappa, eps, target_mass=tm, dual_lr=args.dual_lr)
+        return PriceRule(args.kappa, eps, target_mass=tm, dual_lr=args.dual_lr,
+                         mode=getattr(args, "price_mode", "plan"))
     if r == "aot":
         return AOTRule(eps)
     if r == "ppot":
@@ -427,10 +558,14 @@ def rule_name_fields(args):
         f += [("cnt", args.pseudo_counts), ("wu", args.warmup)]
     elif r == "expected":
         f += [("prior", args.prior)]
+        if getattr(args, "expected_src", "stratified") != "stratified":
+            f += [("src", args.expected_src)]
     elif r == "price":
         f += [("kap", args.kappa)]
         if args.target_mass >= 0:
             f += [("tm", args.target_mass), ("dlr", args.dual_lr)]
+        if getattr(args, "price_mode", "plan") != "plan":
+            f += [("pm", args.price_mode)]
     elif r == "aot":
         f += [("a", args.aot_alpha), ("b", args.aot_beta)]
     elif r == "ppot":

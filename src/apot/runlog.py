@@ -137,26 +137,44 @@ def open_run(root, fields, config, overwrite=False, print_name=False):
 class MassLog:
     """Per-batch transport diagnostics, written to batches.csv and summarised in done.json."""
 
-    def __init__(self, run, every=1):
+    def __init__(self, run, every=1, n_classes=0, window=100):
         self.run, self.every = run, every
         self.s, self.ov, self.cross, self.ms = [], [], [], []
+        # optional diagnostic (n_classes > 0): mass leaving each source class, summed per window of steps
+        self.n_classes, self.window, self.class_mass = n_classes, window, {}
 
-    def add(self, step, P, info, C, ms, ys=None, yt=None, k=0):
+    def add(self, step, P, info, C, ms, ys=None, yt=None, k=0, a=None):
         s = float(P.sum())
         row = {"step": step, "k": k, "s": round(s, 6), "s_req": info.get("s_req", ""),
                "lam": info.get("lam", ""), "cost": float((P * C).sum()), "ms": round(ms, 3)}
+        row.update({k: round(float(v), 6) for k, v in info.items() if k.startswith("sh_")})  # shadow masses
         self.s.append(s)
         self.ms.append(ms)
         if ys is not None and yt is not None:
-            from .overlap import batch_overlap
+            from .overlap import batch_overlap, capacity_overlap
             ncls = int(max(ys.max(), yt.max())) + 1
-            ov = batch_overlap(ys, yt, ncls)
+            if a is not None and len(a) == len(yt):  # source marginal reweighted by class
+                ov = capacity_overlap(ys, a, yt, ncls)
+            else:
+                ov = batch_overlap(ys, yt, ncls) * max(len(ys), len(yt)) / len(yt)  # share of the target batch
             cross = float(P[ys[:, None] != yt[None, :]].sum()) / max(s, 1e-12)
             row.update(ov=round(ov, 6), cross=round(cross, 6))
             self.ov.append(ov)
             self.cross.append(cross)
+        if self.n_classes and ys is not None:
+            w = self.class_mass.setdefault(step // self.window, np.zeros(self.n_classes + 1))
+            np.add.at(w, ys, P.sum(1))
+            w[-1] += 1  # batch pairs in this window
         if step % self.every == 0:
             self.run.row("batches.csv", row)
+
+    def save_class_mass(self, shared=None):
+        """class_mass.npz: mass[w, c] = total mass sent from source class c in window w."""
+        wins = sorted(self.class_mass)
+        tab = np.stack([self.class_mass[w] for w in wins])
+        mask = np.ones(self.n_classes, bool) if shared is None else np.isin(np.arange(self.n_classes), shared)
+        np.savez(os.path.join(self.run.dir, "class_mass.npz"), step=np.array(wins) * self.window,
+                 mass=tab[:, :-1], batches=tab[:, -1], shared=mask)
 
     def summary(self):
         out = {"mean_s": float(np.mean(self.s)) if self.s else None,
